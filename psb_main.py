@@ -26,7 +26,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from PIL import Image
 
 CONFIG_FILE = Path(__file__).with_name("psb_config.json")
 
@@ -46,7 +45,9 @@ class ConversionWorker(QObject):
 
     def run(self):
         try:
-            if self.mode == "1スプレッドシート処理方式":
+            if self.mode == "1スプレッドシート処理方式(固定step)":
+                self._run_spreadsheet_fixed_step_mode()
+            elif self.mode == "1スプレッドシート処理方式":
                 self._run_spreadsheet_mode()
             else:
                 self._run_individual_mode()
@@ -78,73 +79,20 @@ class ConversionWorker(QObject):
     def _run_spreadsheet_mode(self):
         tmp_dir = Path(tempfile.gettempdir())
         base_name = uuid.uuid4().hex
-        tmp1 = tmp_dir / f"{base_name}_tmp1.png"
-        tmp2 = tmp_dir / f"{base_name}_tmp2.png"
+        manifest = tmp_dir / f"{base_name}_batch.tsv"
+
+        current_num = self.start_num
+        lines = []
+        for img_path in self.files:
+            number_str = f"{current_num:03d}"
+            output_path = f"{self.output_dir}{number_str}_{self.name_part}.png"
+            lines.append(f"{img_path}\t{output_path}")
+            current_num += 5
 
         try:
-            images = []
-            for path in self.files:
-                with Image.open(path) as img:
-                    # コピーしておかないとファイルクローズ後に使えないのでcopy()する
-                    images.append(img.convert("RGBA").copy())
+            manifest.write_text("\n".join(lines), encoding="utf-8")
 
-            if not images:
-                self.progress.emit("画像の読み込みに失敗しました。")
-                return
-
-            limit = 10000
-
-            placements = []
-            rows_counts = []
-            current_x = 0
-            current_y = 0
-            row_height = 0
-            row_count = 0
-            max_width = 0
-
-            for im in images:
-                if im.width > limit or im.height > limit:
-                    self.progress.emit(
-                        f"画像の一枚が上限({limit}x{limit})を超えています。サイズ: {im.width}x{im.height}。"
-                    )
-                    self.progress.emit("画像サイズを小さくするか、個別方式で再実行してください。")
-                    return
-
-                if current_x > 0 and current_x + im.width > limit:
-                    current_y += row_height
-                    current_x = 0
-                    row_height = 0
-                    rows_counts.append(row_count)
-                    row_count = 0
-
-                placements.append((current_x, current_y, im.width, im.height))
-                current_x += im.width
-                row_height = max(row_height, im.height)
-                row_count += 1
-                max_width = max(max_width, current_x)
-
-            rows_counts.append(row_count)
-            total_height = current_y + row_height
-            cols = max(rows_counts) if rows_counts else 0
-            rows = len(rows_counts)
-
-            if max_width > limit or total_height > limit:
-                self.progress.emit(
-                    f"連結後の画像サイズがPixel Snapperの上限({limit}x{limit})を超えています。現在のサイズ: {max_width}x{total_height}。"
-                )
-                self.progress.emit("画像枚数を減らすか、個別方式で再実行してください。")
-                return
-
-            combined = Image.new("RGBA", (max_width, total_height), (0, 0, 0, 0))
-
-            for im, pos in zip(images, placements):
-                x, y, _, _ = pos
-                combined.paste(im, (x, y))
-
-            combined.save(tmp1)
-            self.progress.emit(f"一時ファイルを作成しました: {tmp1}")
-
-            cmd = ["cargo", "run", str(tmp1), str(tmp2), "24"]
+            cmd = ["cargo", "run", "--", "--batch", str(manifest), "24"]
             result = subprocess.run(
                 cmd,
                 cwd=self.pixel_dir,
@@ -156,57 +104,59 @@ class ConversionWorker(QObject):
                 self.progress.emit(f"変換に失敗しました: {err_text}")
                 return
 
-            if not tmp2.exists():
-                self.progress.emit("第二の一時ファイルが生成されませんでした。")
-                return
-
-            with Image.open(tmp2) as processed:
-                width = processed.width
-                height = processed.height
-
-                if rows == 0 or cols == 0:
-                    self.progress.emit("分割レイアウトが空です。")
-                    return
-
-                padded_w = ((width + cols - 1) // cols) * cols
-                padded_h = ((height + rows - 1) // rows) * rows
-                if padded_w != width or padded_h != height:
-                    padded = Image.new(processed.mode, (padded_w, padded_h))
-                    padded.paste(processed, (0, 0))
-                    processed = padded
-                    width = padded_w
-                    height = padded_h
-
-                base_w = width // cols
-                base_h = height // rows
-
-                current_num = self.start_num
-                idx = 0
-                for r in range(rows):
-                    for c in range(cols):
-                        if idx >= len(images):
-                            break
-                        left = base_w * c
-                        right = base_w * (c + 1)
-                        top = base_h * r
-                        bottom = base_h * (r + 1)
-                        part = processed.crop((left, top, right, bottom))
-                        number_str = f"{current_num:03d}"
-                        output_path = f"{self.output_dir}{number_str}_{self.name_part}.png"
-                        part.save(output_path)
-                        self.progress.emit(f"出力: {output_path}")
-                        current_num += 5
-                        idx += 1
+            for line in lines:
+                output_path = line.split("\t", 1)[1]
+                self.progress.emit(f"出力: {output_path}")
 
             self.progress.emit("1スプレッドシート処理方式が完了しました。")
         finally:
-            for path in (tmp1, tmp2):
-                try:
-                    if path.exists():
-                        path.unlink()
-                except Exception:
-                    # 後片付け失敗は致命的でないので無視する
-                    pass
+            try:
+                if manifest.exists():
+                    manifest.unlink()
+            except Exception:
+                # 後片付け失敗は致命的でないので無視する
+                pass
+
+    def _run_spreadsheet_fixed_step_mode(self):
+        tmp_dir = Path(tempfile.gettempdir())
+        base_name = uuid.uuid4().hex
+        manifest = tmp_dir / f"{base_name}_batch.tsv"
+
+        current_num = self.start_num
+        lines = []
+        for img_path in self.files:
+            number_str = f"{current_num:03d}"
+            output_path = f"{self.output_dir}{number_str}_{self.name_part}.png"
+            lines.append(f"{img_path}\t{output_path}")
+            current_num += 5
+
+        try:
+            manifest.write_text("\n".join(lines), encoding="utf-8")
+
+            cmd = ["cargo", "run", "--", "--batch-fixed-step", str(manifest), "24"]
+            result = subprocess.run(
+                cmd,
+                cwd=self.pixel_dir,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                err_text = result.stderr.strip() or result.stdout.strip() or "不明なエラー"
+                self.progress.emit(f"変換に失敗しました: {err_text}")
+                return
+
+            for line in lines:
+                output_path = line.split("\t", 1)[1]
+                self.progress.emit(f"出力: {output_path}")
+
+            self.progress.emit("1スプレッドシート処理方式(固定step)が完了しました。")
+        finally:
+            try:
+                if manifest.exists():
+                    manifest.unlink()
+            except Exception:
+                # 後片付け失敗は致命的でないので無視する
+                pass
 
 
 class FileListWidget(QListWidget):
@@ -288,7 +238,9 @@ class AutoPixelSnapper(QWidget):
         # ⑧ processing mode
         grid.addWidget(QLabel("処理方式"), row, 0)
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["1スプレッドシート処理方式", "個別方式(非推奨)"])
+        self.mode_combo.addItems(
+            ["1スプレッドシート処理方式", "1スプレッドシート処理方式(固定step)", "個別方式(非推奨)"]
+        )
         grid.addWidget(self.mode_combo, row, 1)
         row += 1
 
