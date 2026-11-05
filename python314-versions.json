@@ -1,0 +1,29 @@
+{
+  "python": "3.14.10",
+  "packages": [
+    {
+      "name": "PySide6",
+      "version": "6.12.0"
+    },
+    {
+      "name": "PySide6_Addons",
+      "version": "6.12.0"
+    },
+    {
+      "name": "PySide6_Essentials",
+      "version": "6.12.0"
+    },
+    {
+      "name": "PySide6_Pdf",
+      "version": "6.12.0.140"
+    },
+    {
+      "name": "PySide6_WebEngine",
+      "version": "6.12.0.140"
+    },
+    {
+      "name": "shiboken6",
+      "version": "6.12.0"
+    }
+  ]
+}
